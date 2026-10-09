@@ -1,0 +1,63 @@
+# Straight Scan 🩻
+
+An AI health reader that says what it actually sees. Upload a photo of lab/test
+results or a snapshot of a CT scan (X-ray and MRI too), and it gives you a
+straight, honest read: what's visible, how sure it is, what it **can't** tell
+from a photo, a plain-English summary, and questions to ask your doctor.
+
+Its core rule: **describe, never diagnose.** It tags every observation CLEAR /
+UNCERTAIN / CAN'T TELL, admits when a photo is too poor to read, and never
+contradicts a radiologist's written report. If the honest answer is "not much,"
+it says that.
+
+## What it won't do
+
+- It won't diagnose you or tell you what's wrong with your health.
+- It won't overrule your doctor or radiologist — ever.
+- It won't pretend a single phone photo of one CT slice is a full study.
+
+## Run it on your computer
+
+```bash
+cd straight-scan
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+It opens in your browser. Paste your OpenAI API key in the sidebar
+(it's only kept for that session).
+
+## Put it on the internet free (so it works from your phone)
+
+1. Put these files in a GitHub repo (github.com → New repository → upload files).
+2. Go to share.streamlit.io → "New app" → pick your repo → Deploy.
+3. In the deployed app: ⋮ menu → Settings → Secrets, and add:
+   `OPENAI_API_KEY = "sk-your-key-here"`
+4. Open the app's URL on your phone and bookmark it. Done — no key needed afterward.
+
+## Where to get an API key
+
+platform.openai.com → sign up → API keys → Create. It's pay-as-you-go;
+a read costs a few cents at most with the default quick-read brain
+(`gpt-4o-mini`). One key also powers Straight Talk, if you run both.
+
+## Privacy note
+
+Uploads are sent to OpenAI's API for analysis — that's how the app thinks.
+Crop your name and date of birth out of photos before uploading when you can.
+Saved reads live in `history.json` in the app folder; hit "Clear saved reads"
+in the sidebar to wipe them.
+
+## Use the brain anywhere (no app needed)
+
+`straight-scan-prompt.md` is the system prompt by itself. Paste it at the top
+of any AI chat that can see images (ChatGPT, Claude, whatever), attach your
+photo, and that chat becomes Straight Scan.
+
+## Make it yours
+
+- `MODELS` at the top of `app.py` — "Deep look (gpt-4o)" sees more detail on
+  tricky scans but costs more per read.
+- `MAX_PDF_PAGES` — how many pages of a PDF get sent (default 6).
+- `SYSTEM_PROMPT` — the honesty rules. Tweak a rule, re-run, see how the
+  answers change.

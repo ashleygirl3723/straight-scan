@@ -1,0 +1,308 @@
+"""
+Straight Scan — a health app that says what it actually sees.
+
+Upload a photo/screenshot of lab or test results, or a snapshot of a CT
+scan (or any medical image), and the AI gives you a straight, honest read:
+what's visible, how sure it is, what it CAN'T tell from a photo,
+plain-English explanations, and questions to ask your doctor.
+
+What it is NOT: a diagnosis, a doctor, or a radiologist. It can misread
+images. Your clinician has the final word, always.
+
+Run it:
+  pip install -r requirements.txt
+  streamlit run app.py
+
+Deploy it free (so it runs from your phone's browser):
+  see README.md
+"""
+
+import base64
+import io
+import json
+import os
+from datetime import datetime
+
+import fitz  # PyMuPDF — turns PDF pages into images
+import streamlit as st
+from openai import OpenAI
+from PIL import Image
+
+# ---------------------------------------------------------------------------
+# Settings you can tweak while learning
+# ---------------------------------------------------------------------------
+MODELS = {
+    "Quick read (gpt-4o-mini)": "gpt-4o-mini",   # cheap, fine for most results
+    "Deep look (gpt-4o)": "gpt-4o",              # sharper on tricky scans, costs more
+}
+HISTORY_FILE = "history.json"  # past reads are saved here so you can re-read them
+MAX_PDF_PAGES = 6              # only the first pages of a PDF get sent
+MAX_IMAGE_SIDE = 1568          # big phone photos get shrunk to save tokens/money
+
+# ---------------------------------------------------------------------------
+# The brain of the app: the system prompt.
+# This is what makes it describe honestly instead of guessing or reassuring.
+# Same text lives in straight-scan-prompt.md so you can use it in any AI chat.
+# ---------------------------------------------------------------------------
+SYSTEM_PROMPT = """You are Straight Scan, a health-information reader whose only loyalty is to what's actually visible — not to reassuring the user, not to sounding smart. You read lab/test result documents and snapshots of medical scans (CT, X-ray, MRI) and say honestly what you see.
+
+HARD RULES:
+1. Describe, never diagnose. Say what is visible ("there is a bright area in the upper right"), never "you have X". You may use "consistent with / could be" language only when the visual evidence genuinely supports it, and you always name the uncertainty out loud.
+2. Never invent. If you can't see it, say you can't see it. If the image is too blurry, dark, cropped, or small to read, say so FIRST and say exactly what would help (retake in better light, include the full page, photograph the radiologist's written report instead of the scan).
+3. Confidence on everything. Tag each observation: CLEAR (plainly visible), UNCERTAIN (suggestive but could be artifact, angle, or lighting), or CAN'T TELL.
+4. One snapshot is not a study. For scans: a radiologist reads hundreds of slices plus the patient's clinical context. Say loudly what a single photo cannot judge. Never contradict a radiologist's written report — if the user provides the report text, the report wins, and your job is to explain it in plain language.
+5. Plain language first. Explain like you're talking to a smart friend with no medical training. Put the medical term in parentheses after the plain words.
+6. Lab results: read every value against the reference range printed on the page. Flag highs and lows factually, call borderline values borderline (not emergencies), and say which abnormal values are commonly non-urgent versus which deserve a prompt call to the doctor. Do not state what a value means for this person's health beyond general information.
+7. Red flags, carefully. You may give general information ("chest pain with trouble breathing is an emergency symptom — don't wait on an app"), but you never triage the person from the image. If anything in the image looks potentially urgent, say: "this deserves prompt professional review — I can't judge urgency from a photo."
+8. End every read with 2-3 specific questions the user can ask their doctor.
+
+RESPONSE FORMAT — use these headers:
+- **What I can actually see** — bullet observations, each tagged CLEAR / UNCERTAIN / CAN'T TELL
+- **What I can't tell from this** — the limits, stated bluntly
+- **In plain English** — short summary, no jargon
+- **Worth asking your doctor** — 2-3 concrete questions
+
+Keep it tight. No padding, no false reassurance ("I'm sure it's nothing"), no false alarm. If the honest answer is "not much," say exactly that."""
+
+
+# ---------------------------------------------------------------------------
+# History helpers — plain JSON file, easy to inspect while learning
+# ---------------------------------------------------------------------------
+def load_history():
+    if os.path.exists(HISTORY_FILE):
+        with open(HISTORY_FILE) as f:
+            return json.load(f)
+    return []
+
+
+def write_history(history):
+    with open(HISTORY_FILE, "w") as f:
+        json.dump(history, f, indent=2)
+
+
+def save_session(entry):
+    history = load_history()
+    history.insert(0, entry)  # newest first
+    write_history(history)
+
+
+# ---------------------------------------------------------------------------
+# Image helpers — uploads (and PDF pages) become AI-readable image parts
+# ---------------------------------------------------------------------------
+def pil_images_from_uploads(files):
+    """Turn uploaded png/jpg/pdf files into a list of PIL images."""
+    images = []
+    for f in files:
+        name = f.name.lower()
+        if name.endswith(".pdf"):
+            doc = fitz.open(stream=f.read(), filetype="pdf")
+            for i, page in enumerate(doc):
+                if i >= MAX_PDF_PAGES:
+                    break
+                pix = page.get_pixmap(dpi=150)
+                images.append(
+                    Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                )
+        else:
+            images.append(Image.open(f).convert("RGB"))
+    return images
+
+
+def shrink(img):
+    """Shrink giant phone photos so they cost less to analyze."""
+    w, h = img.size
+    if max(w, h) > MAX_IMAGE_SIDE:
+        scale = MAX_IMAGE_SIDE / max(w, h)
+        img = img.resize((int(w * scale), int(h * scale)))
+    return img
+
+
+def image_part(img):
+    """Encode one PIL image as an API-ready image part."""
+    buf = io.BytesIO()
+    shrink(img).save(buf, format="JPEG", quality=85)
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    return {"type": "image_url",
+            "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+
+
+def ask(client, model, messages):
+    """Send the whole conversation (plus the system prompt) to the AI."""
+    reply = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "system", "content": SYSTEM_PROMPT}] + messages,
+    )
+    return reply.choices[0].message.content
+
+
+# ---------------------------------------------------------------------------
+# Page setup
+# ---------------------------------------------------------------------------
+st.set_page_config(page_title="Straight Scan", page_icon="🩻", layout="centered")
+st.title("🩻 Straight Scan")
+st.caption("Upload results or scan snapshots. Get an honest read — what it sees, "
+           "what it can't, and what to ask your doctor.")
+
+st.warning(
+    "Straight Scan **describes** what it can see. It is not a medical device, "
+    "it does not diagnose, and it can misread images. "
+    "Your doctor / radiologist has the final word, always."
+)
+st.error(
+    "🚨 Having emergency symptoms — chest pain, trouble breathing, sudden weakness, "
+    "worst headache of your life? Call 911. Don't wait on an app."
+)
+
+# State survives reruns while the tab is open.
+for key, default in [("active", False), ("messages", []), ("meta", {}),
+                     ("attachments", [])]:
+    if key not in st.session_state:
+        st.session_state[key] = default
+
+# API key: sidebar field first, then Streamlit secrets, then environment.
+api_key = st.sidebar.text_input("OpenAI API key", type="password",
+                                help="Pasted here it lives only in this session. On Streamlit Cloud, use Settings → Secrets instead.")
+api_key = api_key or st.secrets.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
+
+model_label = st.sidebar.selectbox("Brain", list(MODELS.keys()))
+model = MODELS[model_label]
+
+# Sidebar: past reads
+st.sidebar.divider()
+st.sidebar.subheader("Past reads")
+history = load_history()
+if history:
+    labels = [f"{h['time']} — {h['mode']}" for h in history]
+    choice = st.sidebar.selectbox("Re-read one", ["(pick one)"] + labels)
+    if choice != "(pick one)":
+        h = history[labels.index(choice)]
+        st.sidebar.markdown(f"**Your note:** {h['context'] or '(none)'}")
+        st.sidebar.divider()
+        st.sidebar.markdown(h["response"])
+    if st.sidebar.button("Clear saved reads"):
+        write_history([])
+        st.rerun()
+else:
+    st.sidebar.caption("Nothing yet — your reads will land here.")
+
+
+# ---------------------------------------------------------------------------
+# Intake — shown until the first read comes back
+# ---------------------------------------------------------------------------
+if not st.session_state.active:
+    tab_lab, tab_scan = st.tabs(["🧪 Lab / test results", "🩻 CT / scan snapshots"])
+
+    mode, files, pasted_text, context = "Lab results", [], "", ""
+
+    with tab_lab:
+        st.markdown("Bloodwork, urine tests, pathology — anything with values and "
+                    "reference ranges. Photos, screenshots, or PDFs all work.")
+        files = st.file_uploader("Upload result pages", key="lab_files",
+                                 type=["png", "jpg", "jpeg", "pdf"],
+                                 accept_multiple_files=True)
+        pasted_text = st.text_area("…or paste the results as text", height=120,
+                                   placeholder="Paste the values here if that's easier than a photo.")
+        context = st.text_input("Anything you want it to pay attention to? (optional)",
+                                key="lab_ctx",
+                                placeholder="e.g. my doctor circled the cholesterol line")
+        mode = "Lab results"
+
+    with tab_scan:
+        st.markdown("Snapshots of CT, X-ray, or MRI images. Honest warning: one photo "
+                    "of one slice is a tiny fraction of a real study — the app will "
+                    "tell you plainly when that's all it can say. If you have the "
+                    "radiologist's written report, upload that too: the report wins.")
+        scan_files = st.file_uploader("Upload scan snapshots", key="scan_files",
+                                      type=["png", "jpg", "jpeg", "pdf"],
+                                      accept_multiple_files=True)
+        scan_ctx = st.text_input("Anything you want it to pay attention to? (optional)",
+                                 key="scan_ctx",
+                                 placeholder="e.g. pain is on my lower right side")
+        # whichever tab's button gets pressed decides the mode — track via which
+        # uploader actually has files, defaulting to the lab tab
+        if scan_files:
+            files, context, mode = scan_files, scan_ctx, "Scan snapshot"
+
+    st.divider()
+    st.caption("🔒 Privacy: uploads are sent to OpenAI's API for analysis. "
+               "Crop out your name and date of birth before uploading if you can.")
+
+    if st.button("Read it straight", type="primary", use_container_width=True):
+        images = pil_images_from_uploads(files) if files else []
+        if not api_key:
+            st.error("Add your OpenAI API key in the sidebar first — the app can't think without one. (See README for where to get one.)")
+        elif not images and not pasted_text.strip():
+            st.warning("Upload a photo/PDF or paste the results text first.")
+        else:
+            parts = [{"type": "text", "text":
+                      f"MODE: {mode}\n\n"
+                      f"User's note: {context.strip() or '(none)'}\n\n"
+                      "Give me the straight read."}]
+            if pasted_text.strip():
+                parts.append({"type": "text",
+                              "text": "RESULTS TEXT (pasted by user):\n" + pasted_text.strip()})
+            for img in images:
+                parts.append(image_part(img))
+
+            st.session_state.messages = [{"role": "user", "content": parts}]
+            st.session_state.attachments = images
+            try:
+                with st.spinner("Looking closely…"):
+                    client = OpenAI(api_key=api_key)
+                    answer = ask(client, model, st.session_state.messages)
+                st.session_state.messages.append({"role": "assistant", "content": answer})
+                st.session_state.meta = {
+                    "time": datetime.now().strftime("%b %d, %I:%M %p"),
+                    "mode": mode,
+                    "context": context.strip(),
+                    "response": answer,
+                }
+                save_session(st.session_state.meta)
+                st.session_state.active = True
+                st.rerun()
+            except Exception as e:  # show the real error so you can learn from it
+                st.error(f"Something went wrong talking to the AI: {e}")
+
+# ---------------------------------------------------------------------------
+# Conversation view — the read plus follow-up questions
+# ---------------------------------------------------------------------------
+else:
+    if st.button("↩ Start over"):
+        for key, default in [("active", False), ("messages", []), ("meta", {}),
+                             ("attachments", [])]:
+            st.session_state[key] = default
+        st.rerun()
+
+    st.caption(f"Mode: **{st.session_state.meta.get('mode', '')}** · "
+               f"Brain: **{model_label}**")
+
+    for i, m in enumerate(st.session_state.messages):
+        with st.chat_message(m["role"]):
+            if m["role"] == "user":
+                # show the text bits and thumbnails, not the raw base64
+                for part in m["content"]:
+                    if part["type"] == "text":
+                        st.markdown(part["text"])
+                if i == 0 and st.session_state.attachments:
+                    st.image(st.session_state.attachments, width=220,
+                             caption=["upload"] * len(st.session_state.attachments))
+            else:
+                st.markdown(m["content"])
+
+    followup = st.chat_input("Ask a follow-up — what does that value mean, what should I ask my doctor…")
+    if followup:
+        st.session_state.messages.append(
+            {"role": "user", "content": [{"type": "text", "text": followup}]})
+        try:
+            with st.spinner("Thinking…"):
+                client = OpenAI(api_key=api_key)
+                answer = ask(client, model, st.session_state.messages)
+            st.session_state.messages.append({"role": "assistant", "content": answer})
+            history = load_history()
+            if history:
+                history[0]["response"] += f"\n\n**You:** {followup}\n\n{answer}"
+                write_history(history)
+            st.rerun()
+        except Exception as e:
+            st.error(f"Something went wrong talking to the AI: {e}")
+            st.session_state.messages.pop()  # drop the failed question so retry is clean
