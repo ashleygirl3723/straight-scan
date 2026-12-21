@@ -24,6 +24,7 @@ import io
 import json
 import os
 import tempfile
+import time
 from datetime import datetime
 
 import fitz  # PyMuPDF — turns PDF pages into images
@@ -40,9 +41,19 @@ BASE_URL = "https://openrouter.ai/api/v1"  # OpenRouter, OpenAI-compatible
 # model doesn't 429 the whole app. Swap in the sidebar if you ever want a
 # specific free vision model, e.g. google/gemma-4-26b-a4b-it:free
 DEFAULT_MODEL = "openrouter/free"
+# If the chosen free provider is busy/down (429/503 etc.), try these free
+# vision models in order before giving up. All verified image-capable.
+FALLBACK_MODELS = [
+    "openrouter/free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+]
+RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 HISTORY_FILE = "history.json"  # past reads are saved here so you can re-read them
 MAX_PDF_PAGES = 6              # only the first pages of a PDF get sent
 MAX_IMAGE_SIDE = 1568          # big phone photos get shrunk to save tokens/money
+MAX_FRAME_SIDE = 1024          # video frames go smaller: 8 big frames can
+                               # exceed a free provider's payload limits
 MAX_VIDEO_FRAMES = 8           # still frames pulled from each video clip
 MAX_TOTAL_IMAGES = 12          # photos + PDF pages + video frames, all together
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv"}
@@ -188,31 +199,145 @@ def pil_images_from_uploads(files):
     return images
 
 
-def shrink(img):
+def shrink(img, max_side=MAX_IMAGE_SIDE):
     """Shrink giant phone photos so they cost less to analyze."""
     w, h = img.size
-    if max(w, h) > MAX_IMAGE_SIDE:
-        scale = MAX_IMAGE_SIDE / max(w, h)
+    if max(w, h) > max_side:
+        scale = max_side / max(w, h)
         img = img.resize((int(w * scale), int(h * scale)))
     return img
 
 
-def image_part(img):
-    """Encode one PIL image as an API-ready image part."""
+def image_part(img, is_video_frame=False):
+    """Encode one PIL image as an API-ready image part. Video frames are
+    sent smaller/lighter than photos: a full set of 8 large frames can
+    exceed a free provider's limits and fail the whole read."""
     buf = io.BytesIO()
-    shrink(img).save(buf, format="JPEG", quality=85)
+    if is_video_frame:
+        shrink(img, MAX_FRAME_SIDE).save(buf, format="JPEG", quality=80)
+    else:
+        shrink(img).save(buf, format="JPEG", quality=85)
     b64 = base64.b64encode(buf.getvalue()).decode()
     return {"type": "image_url",
             "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
 
 
+def _error_status(e):
+    """HTTP status from an OpenAI-style exception, if it carries one."""
+    for attr in ("status_code", "status"):
+        code = getattr(e, attr, None)
+        if isinstance(code, int):
+            return code
+    response = getattr(e, "response", None)
+    code = getattr(response, "status_code", None)
+    return code if isinstance(code, int) else None
+
+
+def _is_retryable(e):
+    """Busy/down free-provider failures worth trying another model for.
+    Auth errors (401/403) are not: every model would fail the same way."""
+    status = _error_status(e)
+    if status is not None:
+        return status in RETRYABLE_STATUS or status == 404
+    text = f"{type(e).__name__}: {e}".lower()
+    return any(word in text for word in
+               ("provider", "timeout", "timed out", "connection",
+                "overloaded", "rate limit", "temporarily"))
+
+
+def _count_images(messages):
+    count = 0
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list):
+            count += sum(1 for part in content
+                         if isinstance(part, dict)
+                         and part.get("type") == "image_url")
+    return count
+
+
+def _reduced_messages(messages, keep=4):
+    """Copy of the conversation keeping only the first `keep` images
+    (and dropping the timestamp label right before a dropped frame)."""
+    reduced = []
+    kept = 0
+    for m in messages:
+        content = m.get("content")
+        if not isinstance(content, list):
+            reduced.append(m)
+            continue
+        parts = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                if kept >= keep:
+                    # drop a frame's timestamp label along with the frame
+                    if (parts and isinstance(parts[-1], dict)
+                            and parts[-1].get("type") == "text"
+                            and "video frame at" in parts[-1].get("text", "")):
+                        parts.pop()
+                    continue
+                kept += 1
+            parts.append(part)
+        reduced.append({**m, "content": parts})
+    return reduced
+
+
 def ask(client, model, messages):
-    """Send the whole conversation (plus the system prompt) to the AI."""
-    reply = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "system", "content": SYSTEM_PROMPT}] + messages,
-    )
-    return reply.choices[0].message.content
+    """Send the conversation (plus system prompt) to the AI, resiliently.
+
+    Tries the chosen model first, then free vision fallbacks, on
+    busy/down-provider errors. If a many-image call still fails, one
+    last round sends only the first 4 images. Returns
+    (answer, model_that_answered, used_reduced_images).
+    """
+    chain = []
+    for candidate in [model] + FALLBACK_MODELS:
+        candidate = (candidate or "").strip()
+        if candidate and candidate not in chain:
+            chain.append(candidate)
+
+    rounds = [(messages, False)]
+    if _count_images(messages) > 4:
+        rounds.append((_reduced_messages(messages, keep=4), True))
+
+    last_error = None
+    for round_index, (round_messages, reduced) in enumerate(rounds):
+        for attempt, candidate in enumerate(chain):
+            if attempt or round_index:
+                time.sleep(2 if attempt == 1 and not round_index else 5)
+            try:
+                reply = client.chat.completions.create(
+                    model=candidate,
+                    messages=([{"role": "system", "content": SYSTEM_PROMPT}]
+                              + round_messages),
+                )
+                answer = reply.choices[0].message.content
+                if not answer or not answer.strip():
+                    raise RuntimeError("Provider returned an empty answer")
+                return answer, candidate, reduced
+            except Exception as e:
+                last_error = e
+                status = _error_status(e)
+                if status in (401, 403):
+                    raise  # key problem — fallbacks would fail identically
+                if status == 400 and not reduced and len(rounds) > 1:
+                    break  # likely payload — go straight to fewer images
+                if not _is_retryable(e) and status != 400:
+                    raise
+                # else: busy/down provider — try the next model / round
+    raise last_error
+
+
+def friendly_error(e, retry_hint):
+    """Plain-language error for the user, technical detail kept small."""
+    if _error_status(e) in (401, 403):
+        st.error("The AI key was rejected. Check the OpenRouter API key "
+                 "in the sidebar (or Settings → Secrets) and try again.")
+    else:
+        st.error("The free AI providers are busy or down right now — "
+                 f"this isn't your upload. Wait a minute and {retry_hint}.")
+    detail = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
+    st.caption(f"Technical detail: {detail}")
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +360,8 @@ st.error(
 
 # State survives reruns while the tab is open.
 for key, default in [("active", False), ("messages", []), ("meta", {}),
-                     ("attachments", []), ("attachment_labels", [])]:
+                     ("attachments", []), ("attachment_labels", []),
+                     ("model_used", ""), ("used_reduced", False)]:
     if key not in st.session_state:
         st.session_state[key] = default
 
@@ -353,7 +479,7 @@ if not st.session_state.active:
             for img, label in images:
                 if label:
                     parts.append({"type": "text", "text": label})
-                parts.append(image_part(img))
+                parts.append(image_part(img, is_video_frame=bool(label)))
 
             st.session_state.messages = [{"role": "user", "content": parts}]
             st.session_state.attachments = [img for img, _ in images]
@@ -361,20 +487,26 @@ if not st.session_state.active:
                                                   for _, label in images]
             try:
                 with st.spinner("Looking closely…"):
-                    client = OpenAI(api_key=api_key, base_url=BASE_URL)
-                    answer = ask(client, model, st.session_state.messages)
+                    client = OpenAI(api_key=api_key, base_url=BASE_URL,
+                                    max_retries=0)
+                    (answer, model_used,
+                     used_reduced) = ask(client, model,
+                                         st.session_state.messages)
+                    st.session_state.model_used = model_used
+                    st.session_state.used_reduced = used_reduced
                 st.session_state.messages.append({"role": "assistant", "content": answer})
                 st.session_state.meta = {
                     "time": datetime.now().strftime("%b %d, %I:%M %p"),
                     "mode": mode,
                     "context": context.strip(),
                     "response": answer,
+                    "model": model_used,
                 }
                 save_session(st.session_state.meta)
                 st.session_state.active = True
                 st.rerun()
-            except Exception as e:  # show the real error so you can learn from it
-                st.error(f"Something went wrong talking to the AI: {e}")
+            except Exception as e:
+                friendly_error(e, "tap “Read it straight” again")
 
 # ---------------------------------------------------------------------------
 # Conversation view — the read plus follow-up questions
@@ -382,12 +514,16 @@ if not st.session_state.active:
 else:
     if st.button("↩ Start over"):
         for key, default in [("active", False), ("messages", []), ("meta", {}),
-                             ("attachments", []), ("attachment_labels", [])]:
+                             ("attachments", []), ("attachment_labels", []),
+                             ("model_used", ""), ("used_reduced", False)]:
             st.session_state[key] = default
         st.rerun()
 
     st.caption(f"Mode: **{st.session_state.meta.get('mode', '')}** · "
-               f"Brain: **{model_label}**")
+               f"Brain: **{st.session_state.model_used or model_label}**")
+    if st.session_state.used_reduced:
+        st.warning("The free providers kept failing on the full set, so "
+                   "this read used only the first 4 images.")
 
     for i, m in enumerate(st.session_state.messages):
         with st.chat_message(m["role"]):
@@ -411,8 +547,14 @@ else:
             {"role": "user", "content": [{"type": "text", "text": followup}]})
         try:
             with st.spinner("Thinking…"):
-                client = OpenAI(api_key=api_key, base_url=BASE_URL)
-                answer = ask(client, model, st.session_state.messages)
+                client = OpenAI(api_key=api_key, base_url=BASE_URL,
+                                max_retries=0)
+                (answer, model_used,
+                 used_reduced) = ask(client, model,
+                                     st.session_state.messages)
+                st.session_state.model_used = model_used
+                st.session_state.used_reduced = (st.session_state.used_reduced
+                                                 or used_reduced)
             st.session_state.messages.append({"role": "assistant", "content": answer})
             history = load_history()
             if history:
@@ -420,5 +562,5 @@ else:
                 write_history(history)
             st.rerun()
         except Exception as e:
-            st.error(f"Something went wrong talking to the AI: {e}")
+            friendly_error(e, "ask again")
             st.session_state.messages.pop()  # drop the failed question so retry is clean

@@ -48,7 +48,10 @@ It opens in your browser. Paste your OpenRouter API key in the sidebar
 openrouter.ai/keys → sign up → Create key. It's free — no card, no paid
 credit. The default brain is `openrouter/free`, an auto-router that picks a
 free vision model with room. The same key powers Coin Checker and your other
-apps, if you run them.
+apps, if you run them. Free providers sometimes return "busy/down" errors
+(429/503) — the app automatically retries other free vision models, and as a
+last resort resends with only the first 4 images, before asking you to wait
+a minute and try again.
 
 ## Privacy note
 
