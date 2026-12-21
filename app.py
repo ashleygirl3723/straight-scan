@@ -47,7 +47,16 @@ FALLBACK_MODELS = [
     "openrouter/free",
     "google/gemma-4-26b-a4b-it:free",
     "nvidia/nemotron-3.5-super-vl:free",
+    "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
 ]
+# Free vision endpoints often only serve requests that allow the provider
+# to collect/train on the data; without this, every free vision call can
+# come back "503 Provider returned error" while text calls work fine.
+# data_collection "allow" makes those endpoints eligible. That is exactly
+# what the privacy caption warns about: free models may log or train on
+# what you send, so crop identifiers out before uploading.
+PROVIDER_ROUTING = {"data_collection": "allow", "allow_fallbacks": True}
 RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 HISTORY_FILE = "history.json"  # past reads are saved here so you can re-read them
 MAX_PDF_PAGES = 6              # only the first pages of a PDF get sent
@@ -301,15 +310,20 @@ def ask(client, model, messages):
         rounds.append((_reduced_messages(messages, keep=4), True))
 
     last_error = None
+    tries = 0
     for round_index, (round_messages, reduced) in enumerate(rounds):
         for attempt, candidate in enumerate(chain):
-            if attempt or round_index:
-                time.sleep(2 if attempt == 1 and not round_index else 5)
+            if tries:
+                # capped backoff: with 5 models x 2 rounds, long sleeps
+                # would make a failing read take minutes
+                time.sleep(min(1 + tries, 3))
+            tries += 1
             try:
                 reply = client.chat.completions.create(
                     model=candidate,
                     messages=([{"role": "system", "content": SYSTEM_PROMPT}]
                               + round_messages),
+                    extra_body={"provider": PROVIDER_ROUTING},
                 )
                 answer = reply.choices[0].message.content
                 if not answer or not answer.strip():

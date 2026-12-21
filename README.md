@@ -57,7 +57,9 @@ a minute and try again.
 
 Uploads are sent to OpenRouter's API for analysis — that's how the app thinks.
 For a video, only the extracted still frames are sent, not the whole video or
-its sound. Free models may log or train on what you send, so crop your name
+its sound. Free models may log or train on what you send — the app explicitly
+allows data-collecting free endpoints, because many free vision providers
+won't serve the request otherwise — so crop your name
 and date of birth out of photos before uploading when you can.
 Saved reads live in `history.json` in the app folder; hit "Clear saved reads"
 in the sidebar to wipe them.
