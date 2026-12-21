@@ -40,7 +40,7 @@ It opens in your browser. Paste your Gemini API key in the sidebar
 1. Put these files in a GitHub repo (github.com → New repository → upload files).
 2. Go to share.streamlit.io → "New app" → pick your repo → Deploy.
 3. In the deployed app: ⋮ menu → Settings → Secrets, and add:
-   `OPENROUTER_API_KEY = "sk-or-your-key-here"`
+   `GEMINI_API_KEY = "your-key-here"`
 4. Open the app's URL on your phone and bookmark it. Done — no key needed afterward.
 
 ## Where to get an API key
