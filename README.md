@@ -1,9 +1,17 @@
 # Straight Scan 🩻
 
 An AI health reader that says what it actually sees. Upload a photo of lab/test
-results or a snapshot of a CT scan (X-ray and MRI too), and it gives you a
-straight, honest read: what's visible, how sure it is, what it **can't** tell
-from a photo, a plain-English summary, and questions to ask your doctor.
+results, a snapshot of a CT scan (X-ray and MRI too), or a short video, and it
+gives you a straight, honest read: what's visible, how sure it is, what it
+**can't** tell from a photo, a plain-English summary, and questions to ask
+your doctor.
+
+Videos (mp4, mov, webm, mkv — e.g. a phone ear-scope clip) are turned into
+up to 8 evenly spaced, timestamped still frames, so the AI reads the sequence
+in order. It sees the frames, not the motion between them or any sound.
+Photos, PDF pages, and video frames together are capped at 12 images per read.
+Frame extraction uses `imageio` + `imageio-ffmpeg` (in `requirements.txt`),
+which bundles its own ffmpeg, so nothing extra needs installing.
 
 Its core rule: **describe, never diagnose.** It tags every observation CLEAR /
 UNCERTAIN / CAN'T TELL, admits when a photo is too poor to read, and never
@@ -45,8 +53,9 @@ apps, if you run them.
 ## Privacy note
 
 Uploads are sent to OpenRouter's API for analysis — that's how the app thinks.
-Free models may log or train on what you send, so crop your name and date of
-birth out of photos before uploading when you can.
+For a video, only the extracted still frames are sent, not the whole video or
+its sound. Free models may log or train on what you send, so crop your name
+and date of birth out of photos before uploading when you can.
 Saved reads live in `history.json` in the app folder; hit "Clear saved reads"
 in the sidebar to wipe them.
 
@@ -62,5 +71,7 @@ photo, and that chat becomes Straight Scan.
   any vision-capable OpenRouter model works; free ones end in `:free`, and
   `openrouter/free` auto-picks one with room.
 - `MAX_PDF_PAGES` — how many pages of a PDF get sent (default 6).
+- `MAX_VIDEO_FRAMES` — still frames pulled from each video (default 8);
+  `MAX_TOTAL_IMAGES` caps photos + PDF pages + frames per read (default 12).
 - `SYSTEM_PROMPT` — the honesty rules. Tweak a rule, re-run, see how the
   answers change.

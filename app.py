@@ -1,8 +1,10 @@
 """
 Straight Scan — a health app that says what it actually sees.
 
-Upload a photo/screenshot of lab or test results, or a snapshot of a CT
-scan (or any medical image), and the AI gives you a straight, honest read:
+Upload a photo/screenshot of lab or test results, a snapshot of a CT
+scan (or any medical image), or a short video (e.g. an ear-scope clip —
+it gets turned into timestamped still frames), and the AI gives you a
+straight, honest read:
 what's visible, how sure it is, what it CAN'T tell from a photo,
 plain-English explanations, and questions to ask your doctor.
 
@@ -21,9 +23,11 @@ import base64
 import io
 import json
 import os
+import tempfile
 from datetime import datetime
 
 import fitz  # PyMuPDF — turns PDF pages into images
+import imageio.v2 as imageio  # reads video frames (ffmpeg bundled via imageio-ffmpeg)
 import streamlit as st
 from openai import OpenAI
 from PIL import Image
@@ -39,6 +43,9 @@ DEFAULT_MODEL = "openrouter/free"
 HISTORY_FILE = "history.json"  # past reads are saved here so you can re-read them
 MAX_PDF_PAGES = 6              # only the first pages of a PDF get sent
 MAX_IMAGE_SIDE = 1568          # big phone photos get shrunk to save tokens/money
+MAX_VIDEO_FRAMES = 8           # still frames pulled from each video clip
+MAX_TOTAL_IMAGES = 12          # photos + PDF pages + video frames, all together
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv"}
 
 # ---------------------------------------------------------------------------
 # The brain of the app: the system prompt.
@@ -88,24 +95,96 @@ def save_session(entry):
 
 
 # ---------------------------------------------------------------------------
-# Image helpers — uploads (and PDF pages) become AI-readable image parts
+# Image helpers — uploads (photos, PDF pages, video frames) become
+# AI-readable image parts. Each item is (PIL image, label); the label is
+# empty for photos/PDF pages and a timestamp for video frames, so the
+# model knows the sequence it is looking at.
 # ---------------------------------------------------------------------------
+def frames_from_video(f):
+    """Pull up to MAX_VIDEO_FRAMES evenly spaced, timestamped frames
+    from an uploaded video. Returns a list of (PIL image, label)."""
+    ext = os.path.splitext(f.name.lower())[1]
+    tmp_path = None
+    reader = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+            tmp.write(f.read())
+            tmp_path = tmp.name
+        reader = imageio.get_reader(tmp_path, "ffmpeg")
+        meta = reader.get_meta_data()
+        fps = meta.get("fps") or 0
+        duration = meta.get("duration") or 0
+        try:
+            total_frames = reader.count_frames()
+        except Exception:
+            total_frames = 0
+        if not duration and fps and total_frames:
+            duration = total_frames / fps
+        if not fps and duration and total_frames:
+            fps = total_frames / duration
+        if not duration or not fps:
+            raise ValueError("couldn't read the video's length or frame rate")
+
+        # ~1 frame per second for short clips, capped; always at least 1.
+        count = max(1, min(MAX_VIDEO_FRAMES, int(duration)))
+        if count == 1:
+            times = [0.0]
+        else:
+            times = [duration * i / (count - 1) for i in range(count)]
+
+        frames = []
+        seen_indexes = set()
+        for t in times:
+            index = int(t * fps)
+            if total_frames:
+                index = min(index, total_frames - 1)
+            if index in seen_indexes:
+                continue
+            seen_indexes.add(index)
+            frame = reader.get_data(index)
+            label = f"{f.name} — video frame at {t:.1f}s of {duration:.1f}s"
+            frames.append((Image.fromarray(frame).convert("RGB"), label))
+        if not frames:
+            raise ValueError("no frames could be pulled from the video")
+        return frames
+    finally:
+        if reader is not None:
+            reader.close()
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
 def pil_images_from_uploads(files):
-    """Turn uploaded png/jpg/pdf files into a list of PIL images."""
+    """Turn uploaded png/jpg/pdf/video files into (PIL image, label) pairs.
+    A file that can't be read gets a named error and is skipped, so one
+    bad upload doesn't sink the rest."""
     images = []
     for f in files:
         name = f.name.lower()
-        if name.endswith(".pdf"):
-            doc = fitz.open(stream=f.read(), filetype="pdf")
-            for i, page in enumerate(doc):
-                if i >= MAX_PDF_PAGES:
-                    break
-                pix = page.get_pixmap(dpi=150)
-                images.append(
-                    Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                )
-        else:
-            images.append(Image.open(f).convert("RGB"))
+        try:
+            if name.endswith(".pdf"):
+                doc = fitz.open(stream=f.read(), filetype="pdf")
+                for i, page in enumerate(doc):
+                    if i >= MAX_PDF_PAGES:
+                        break
+                    pix = page.get_pixmap(dpi=150)
+                    images.append((
+                        Image.frombytes("RGB", [pix.width, pix.height],
+                                        pix.samples),
+                        "",
+                    ))
+            elif os.path.splitext(name)[1] in VIDEO_EXTS:
+                images.extend(frames_from_video(f))
+            else:
+                images.append((Image.open(f).convert("RGB"), ""))
+        except Exception as e:
+            # first line only — ffmpeg errors dump pages of stderr
+            detail = str(e).splitlines()[0][:200] if str(e) else "unknown error"
+            st.error(f"Couldn't read {f.name} — it was skipped. ({detail})")
+    if len(images) > MAX_TOTAL_IMAGES:
+        st.warning(f"That's a lot of images — only the first "
+                   f"{MAX_TOTAL_IMAGES} will be sent for the read.")
+        images = images[:MAX_TOTAL_IMAGES]
     return images
 
 
@@ -141,8 +220,8 @@ def ask(client, model, messages):
 # ---------------------------------------------------------------------------
 st.set_page_config(page_title="Straight Scan", page_icon="🩻", layout="centered")
 st.title("🩻 Straight Scan")
-st.caption("Upload results or scan snapshots. Get an honest read — what it sees, "
-           "what it can't, and what to ask your doctor.")
+st.caption("Upload results, scan snapshots, or a short video. Get an honest "
+           "read — what it sees, what it can't, and what to ask your doctor.")
 
 st.warning(
     "Straight Scan **describes** what it can see. It is not a medical device, "
@@ -156,7 +235,7 @@ st.error(
 
 # State survives reruns while the tab is open.
 for key, default in [("active", False), ("messages", []), ("meta", {}),
-                     ("attachments", [])]:
+                     ("attachments", []), ("attachment_labels", [])]:
     if key not in st.session_state:
         st.session_state[key] = default
 
@@ -205,9 +284,13 @@ if not st.session_state.active:
 
     with tab_lab:
         st.markdown("Bloodwork, urine tests, pathology — anything with values and "
-                    "reference ranges. Photos, screenshots, or PDFs all work.")
-        files = st.file_uploader("Upload result pages", key="lab_files",
-                                 type=["png", "jpg", "jpeg", "pdf"],
+                    "reference ranges. Photos, screenshots, PDFs, or short "
+                    "videos all work. A video gets turned into up to "
+                    f"{MAX_VIDEO_FRAMES} timestamped still frames "
+                    f"({MAX_TOTAL_IMAGES} images max per read).")
+        files = st.file_uploader("Upload result pages or videos", key="lab_files",
+                                 type=["png", "jpg", "jpeg", "pdf",
+                                       "mp4", "mov", "webm", "mkv"],
                                  accept_multiple_files=True)
         pasted_text = st.text_area("…or paste the results as text", height=120,
                                    placeholder="Paste the values here if that's easier than a photo.")
@@ -217,12 +300,19 @@ if not st.session_state.active:
         mode = "Lab results"
 
     with tab_scan:
-        st.markdown("Snapshots of CT, X-ray, or MRI images. Honest warning: one photo "
-                    "of one slice is a tiny fraction of a real study — the app will "
-                    "tell you plainly when that's all it can say. If you have the "
-                    "radiologist's written report, upload that too: the report wins.")
-        scan_files = st.file_uploader("Upload scan snapshots", key="scan_files",
-                                      type=["png", "jpg", "jpeg", "pdf"],
+        st.markdown("Snapshots of CT, X-ray, or MRI images, or a short video clip "
+                    "(like an ear-scope recording). A video gets turned into up "
+                    f"to {MAX_VIDEO_FRAMES} timestamped still frames "
+                    f"({MAX_TOTAL_IMAGES} images max per read) — the app sees "
+                    "the frames, not the motion between them. Honest warning: "
+                    "one photo of one slice is a tiny fraction of a real study "
+                    "— the app will tell you plainly when that's all it can "
+                    "say. If you have the radiologist's written report, upload "
+                    "that too: the report wins.")
+        scan_files = st.file_uploader("Upload scan snapshots or videos",
+                                      key="scan_files",
+                                      type=["png", "jpg", "jpeg", "pdf",
+                                            "mp4", "mov", "webm", "mkv"],
                                       accept_multiple_files=True)
         scan_ctx = st.text_input("Anything you want it to pay attention to? (optional)",
                                  key="scan_ctx",
@@ -234,7 +324,9 @@ if not st.session_state.active:
 
     st.divider()
     st.caption("🔒 Privacy: uploads are sent to OpenRouter's API for analysis, "
-               "and free models may log or train on what you send. "
+               "and free models may log or train on what you send. For a "
+               "video, only the extracted still frames are sent — not the "
+               "whole video or its sound. "
                "Crop out your name and date of birth before uploading if you can.")
 
     if st.button("Read it straight", type="primary", use_container_width=True):
@@ -242,20 +334,31 @@ if not st.session_state.active:
         if not api_key:
             st.error("Add your OpenRouter API key in the sidebar first — the app can't think without one. (Free key: openrouter.ai/keys)")
         elif not images and not pasted_text.strip():
-            st.warning("Upload a photo/PDF or paste the results text first.")
+            st.warning("Upload a photo, PDF, or video — or paste the results "
+                       "text first.")
         else:
             parts = [{"type": "text", "text":
                       f"MODE: {mode}\n\n"
                       f"User's note: {context.strip() or '(none)'}\n\n"
                       "Give me the straight read."}]
+            if any(label for _, label in images):
+                parts.append({"type": "text", "text":
+                              "Video uploads are shown as timestamped still "
+                              "frames in order. The motion between frames, "
+                              "and any sound, are not visible — say so "
+                              "where that limits the read."})
             if pasted_text.strip():
                 parts.append({"type": "text",
                               "text": "RESULTS TEXT (pasted by user):\n" + pasted_text.strip()})
-            for img in images:
+            for img, label in images:
+                if label:
+                    parts.append({"type": "text", "text": label})
                 parts.append(image_part(img))
 
             st.session_state.messages = [{"role": "user", "content": parts}]
-            st.session_state.attachments = images
+            st.session_state.attachments = [img for img, _ in images]
+            st.session_state.attachment_labels = [label or "upload"
+                                                  for _, label in images]
             try:
                 with st.spinner("Looking closely…"):
                     client = OpenAI(api_key=api_key, base_url=BASE_URL)
@@ -279,7 +382,7 @@ if not st.session_state.active:
 else:
     if st.button("↩ Start over"):
         for key, default in [("active", False), ("messages", []), ("meta", {}),
-                             ("attachments", [])]:
+                             ("attachments", []), ("attachment_labels", [])]:
             st.session_state[key] = default
         st.rerun()
 
@@ -294,8 +397,11 @@ else:
                     if part["type"] == "text":
                         st.markdown(part["text"])
                 if i == 0 and st.session_state.attachments:
+                    captions = st.session_state.attachment_labels
+                    if len(captions) != len(st.session_state.attachments):
+                        captions = ["upload"] * len(st.session_state.attachments)
                     st.image(st.session_state.attachments, width=220,
-                             caption=["upload"] * len(st.session_state.attachments))
+                             caption=captions)
             else:
                 st.markdown(m["content"])
 

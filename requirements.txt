@@ -2,3 +2,5 @@ streamlit
 openai
 pymupdf
 pillow
+imageio
+imageio-ffmpeg
