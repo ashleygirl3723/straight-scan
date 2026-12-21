@@ -31,10 +31,11 @@ from PIL import Image
 # ---------------------------------------------------------------------------
 # Settings you can tweak while learning
 # ---------------------------------------------------------------------------
-MODELS = {
-    "Quick read (gpt-4o-mini)": "gpt-4o-mini",   # cheap, fine for most results
-    "Deep look (gpt-4o)": "gpt-4o",              # sharper on tricky scans, costs more
-}
+BASE_URL = "https://openrouter.ai/api/v1"  # OpenRouter, OpenAI-compatible
+# Free auto-router: picks a free vision model with room, so one busy free
+# model doesn't 429 the whole app. Swap in the sidebar if you ever want a
+# specific free vision model, e.g. google/gemma-4-26b-a4b-it:free
+DEFAULT_MODEL = "openrouter/free"
 HISTORY_FILE = "history.json"  # past reads are saved here so you can re-read them
 MAX_PDF_PAGES = 6              # only the first pages of a PDF get sent
 MAX_IMAGE_SIDE = 1568          # big phone photos get shrunk to save tokens/money
@@ -160,12 +161,20 @@ for key, default in [("active", False), ("messages", []), ("meta", {}),
         st.session_state[key] = default
 
 # API key: sidebar field first, then Streamlit secrets, then environment.
-api_key = st.sidebar.text_input("OpenAI API key", type="password",
-                                help="Pasted here it lives only in this session. On Streamlit Cloud, use Settings → Secrets instead.")
-api_key = api_key or st.secrets.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
+api_key = st.sidebar.text_input("OpenRouter API key", type="password",
+                                help="Pasted here it lives only in this session. On Streamlit Cloud, use Settings → Secrets instead. Free key: openrouter.ai/keys")
+api_key = (api_key or st.secrets.get("OPENROUTER_API_KEY")
+           or st.secrets.get("OPENAI_API_KEY")
+           or os.environ.get("OPENROUTER_API_KEY")
+           or os.environ.get("OPENAI_API_KEY"))
 
-model_label = st.sidebar.selectbox("Brain", list(MODELS.keys()))
-model = MODELS[model_label]
+model = st.sidebar.text_input(
+    "Model", value=DEFAULT_MODEL,
+    help="Any vision-capable model on OpenRouter. Free options that see "
+         "images: openrouter/free (auto-router, default), "
+         "google/gemma-4-26b-a4b-it:free, "
+         "nvidia/nemotron-3.5-super-vl:free.")
+model_label = model
 
 # Sidebar: past reads
 st.sidebar.divider()
@@ -224,13 +233,14 @@ if not st.session_state.active:
             files, context, mode = scan_files, scan_ctx, "Scan snapshot"
 
     st.divider()
-    st.caption("🔒 Privacy: uploads are sent to OpenAI's API for analysis. "
+    st.caption("🔒 Privacy: uploads are sent to OpenRouter's API for analysis, "
+               "and free models may log or train on what you send. "
                "Crop out your name and date of birth before uploading if you can.")
 
     if st.button("Read it straight", type="primary", use_container_width=True):
         images = pil_images_from_uploads(files) if files else []
         if not api_key:
-            st.error("Add your OpenAI API key in the sidebar first — the app can't think without one. (See README for where to get one.)")
+            st.error("Add your OpenRouter API key in the sidebar first — the app can't think without one. (Free key: openrouter.ai/keys)")
         elif not images and not pasted_text.strip():
             st.warning("Upload a photo/PDF or paste the results text first.")
         else:
@@ -248,7 +258,7 @@ if not st.session_state.active:
             st.session_state.attachments = images
             try:
                 with st.spinner("Looking closely…"):
-                    client = OpenAI(api_key=api_key)
+                    client = OpenAI(api_key=api_key, base_url=BASE_URL)
                     answer = ask(client, model, st.session_state.messages)
                 st.session_state.messages.append({"role": "assistant", "content": answer})
                 st.session_state.meta = {
@@ -295,7 +305,7 @@ else:
             {"role": "user", "content": [{"type": "text", "text": followup}]})
         try:
             with st.spinner("Thinking…"):
-                client = OpenAI(api_key=api_key)
+                client = OpenAI(api_key=api_key, base_url=BASE_URL)
                 answer = ask(client, model, st.session_state.messages)
             st.session_state.messages.append({"role": "assistant", "content": answer})
             history = load_history()

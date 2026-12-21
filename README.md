@@ -24,7 +24,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-It opens in your browser. Paste your OpenAI API key in the sidebar
+It opens in your browser. Paste your OpenRouter API key in the sidebar
 (it's only kept for that session).
 
 ## Put it on the internet free (so it works from your phone)
@@ -32,19 +32,21 @@ It opens in your browser. Paste your OpenAI API key in the sidebar
 1. Put these files in a GitHub repo (github.com → New repository → upload files).
 2. Go to share.streamlit.io → "New app" → pick your repo → Deploy.
 3. In the deployed app: ⋮ menu → Settings → Secrets, and add:
-   `OPENAI_API_KEY = "sk-your-key-here"`
+   `OPENROUTER_API_KEY = "sk-or-your-key-here"`
 4. Open the app's URL on your phone and bookmark it. Done — no key needed afterward.
 
 ## Where to get an API key
 
-platform.openai.com → sign up → API keys → Create. It's pay-as-you-go;
-a read costs a few cents at most with the default quick-read brain
-(`gpt-4o-mini`). One key also powers Straight Talk, if you run both.
+openrouter.ai/keys → sign up → Create key. It's free — no card, no paid
+credit. The default brain is `openrouter/free`, an auto-router that picks a
+free vision model with room. The same key powers Coin Checker and your other
+apps, if you run them.
 
 ## Privacy note
 
-Uploads are sent to OpenAI's API for analysis — that's how the app thinks.
-Crop your name and date of birth out of photos before uploading when you can.
+Uploads are sent to OpenRouter's API for analysis — that's how the app thinks.
+Free models may log or train on what you send, so crop your name and date of
+birth out of photos before uploading when you can.
 Saved reads live in `history.json` in the app folder; hit "Clear saved reads"
 in the sidebar to wipe them.
 
@@ -56,8 +58,9 @@ photo, and that chat becomes Straight Scan.
 
 ## Make it yours
 
-- `MODELS` at the top of `app.py` — "Deep look (gpt-4o)" sees more detail on
-  tricky scans but costs more per read.
+- `DEFAULT_MODEL` at the top of `app.py`, or the Model box in the sidebar —
+  any vision-capable OpenRouter model works; free ones end in `:free`, and
+  `openrouter/free` auto-picks one with room.
 - `MAX_PDF_PAGES` — how many pages of a PDF get sent (default 6).
 - `SYSTEM_PROMPT` — the honesty rules. Tweak a rule, re-run, see how the
   answers change.
