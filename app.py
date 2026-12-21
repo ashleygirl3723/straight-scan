@@ -36,27 +36,16 @@ from PIL import Image
 # ---------------------------------------------------------------------------
 # Settings you can tweak while learning
 # ---------------------------------------------------------------------------
-BASE_URL = "https://openrouter.ai/api/v1"  # OpenRouter, OpenAI-compatible
-# Free auto-router: picks a free vision model with room, so one busy free
-# model doesn't 429 the whole app. Swap in the sidebar if you ever want a
-# specific free vision model, e.g. google/gemma-4-26b-a4b-it:free
-DEFAULT_MODEL = "openrouter/free"
-# If the chosen free provider is busy/down (429/503 etc.), try these free
-# vision models in order before giving up. All verified image-capable.
+BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"  # Gemini, OpenAI-compatible
+# Gemini free tier (Google AI Studio key). Flash-Lite models have the
+# biggest free daily allowance and read images/video frames.
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 FALLBACK_MODELS = [
-    "openrouter/free",
-    "google/gemma-4-26b-a4b-it:free",
-    "nvidia/nemotron-3.5-super-vl:free",
-    "google/gemma-4-31b-it:free",
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
 ]
-# Free vision endpoints often only serve requests that allow the provider
-# to collect/train on the data; without this, every free vision call can
-# come back "503 Provider returned error" while text calls work fine.
-# data_collection "allow" makes those endpoints eligible. That is exactly
-# what the privacy caption warns about: free models may log or train on
-# what you send, so crop identifiers out before uploading.
-PROVIDER_ROUTING = {"data_collection": "allow", "allow_fallbacks": True}
 RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 HISTORY_FILE = "history.json"  # past reads are saved here so you can re-read them
 MAX_PDF_PAGES = 6              # only the first pages of a PDF get sent
@@ -323,7 +312,6 @@ def ask(client, model, messages):
                     model=candidate,
                     messages=([{"role": "system", "content": SYSTEM_PROMPT}]
                               + round_messages),
-                    extra_body={"provider": PROVIDER_ROUTING},
                 )
                 answer = reply.choices[0].message.content
                 if not answer or not answer.strip():
@@ -345,10 +333,10 @@ def ask(client, model, messages):
 def friendly_error(e, retry_hint):
     """Plain-language error for the user, technical detail kept small."""
     if _error_status(e) in (401, 403):
-        st.error("The AI key was rejected. Check the OpenRouter API key "
+        st.error("The AI key was rejected. Check the Gemini API key "
                  "in the sidebar (or Settings → Secrets) and try again.")
     else:
-        st.error("The free AI providers are busy or down right now — "
+        st.error("The AI is busy or hit its free daily limit right now — "
                  f"this isn't your upload. Wait a minute and {retry_hint}.")
     detail = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
     st.caption(f"Technical detail: {detail}")
@@ -380,19 +368,16 @@ for key, default in [("active", False), ("messages", []), ("meta", {}),
         st.session_state[key] = default
 
 # API key: sidebar field first, then Streamlit secrets, then environment.
-api_key = st.sidebar.text_input("OpenRouter API key", type="password",
-                                help="Pasted here it lives only in this session. On Streamlit Cloud, use Settings → Secrets instead. Free key: openrouter.ai/keys")
-api_key = (api_key or st.secrets.get("OPENROUTER_API_KEY")
-           or st.secrets.get("OPENAI_API_KEY")
-           or os.environ.get("OPENROUTER_API_KEY")
-           or os.environ.get("OPENAI_API_KEY"))
+api_key = st.sidebar.text_input("Gemini API key", type="password",
+                                help="Pasted here it lives only in this session. On Streamlit Cloud, use Settings → Secrets instead. Free key: aistudio.google.com/apikey")
+api_key = (api_key or st.secrets.get("GEMINI_API_KEY")
+           or os.environ.get("GEMINI_API_KEY"))
 
 model = st.sidebar.text_input(
     "Model", value=DEFAULT_MODEL,
-    help="Any vision-capable model on OpenRouter. Free options that see "
-         "images: openrouter/free (auto-router, default), "
-         "google/gemma-4-26b-a4b-it:free, "
-         "nvidia/nemotron-3.5-super-vl:free.")
+    help="Any vision-capable Gemini model. Free options that see "
+         "images: gemini-3.5-flash-lite (default), "
+         "gemini-3.1-flash-lite, gemini-2.5-flash.")
 model_label = model
 
 # Sidebar: past reads
@@ -463,8 +448,8 @@ if not st.session_state.active:
             files, context, mode = scan_files, scan_ctx, "Scan snapshot"
 
     st.divider()
-    st.caption("🔒 Privacy: uploads are sent to OpenRouter's API for analysis, "
-               "and free models may log or train on what you send. For a "
+    st.caption("🔒 Privacy: uploads are sent to Google's Gemini API for analysis, "
+               "and on the free tier Google may use what you send to improve its products. For a "
                "video, only the extracted still frames are sent — not the "
                "whole video or its sound. "
                "Crop out your name and date of birth before uploading if you can.")
@@ -472,7 +457,7 @@ if not st.session_state.active:
     if st.button("Read it straight", type="primary", use_container_width=True):
         images = pil_images_from_uploads(files) if files else []
         if not api_key:
-            st.error("Add your OpenRouter API key in the sidebar first — the app can't think without one. (Free key: openrouter.ai/keys)")
+            st.error("Add your Gemini API key in the sidebar first — the app can't think without one. (Free key: aistudio.google.com/apikey)")
         elif not images and not pasted_text.strip():
             st.warning("Upload a photo, PDF, or video — or paste the results "
                        "text first.")
@@ -536,7 +521,7 @@ else:
     st.caption(f"Mode: **{st.session_state.meta.get('mode', '')}** · "
                f"Brain: **{st.session_state.model_used or model_label}**")
     if st.session_state.used_reduced:
-        st.warning("The free providers kept failing on the full set, so "
+        st.warning("The AI kept failing on the full set, so "
                    "this read used only the first 4 images.")
 
     for i, m in enumerate(st.session_state.messages):

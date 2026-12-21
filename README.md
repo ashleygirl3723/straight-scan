@@ -32,7 +32,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-It opens in your browser. Paste your OpenRouter API key in the sidebar
+It opens in your browser. Paste your Gemini API key in the sidebar
 (it's only kept for that session).
 
 ## Put it on the internet free (so it works from your phone)
@@ -45,22 +45,19 @@ It opens in your browser. Paste your OpenRouter API key in the sidebar
 
 ## Where to get an API key
 
-openrouter.ai/keys → sign up → Create key. It's free — no card, no paid
-credit. The default brain is `openrouter/free`, an auto-router that picks a
-free vision model with room. The same key powers Coin Checker and your other
-apps, if you run them. Free providers sometimes return "busy/down" errors
-(429/503) — the app automatically retries other free vision models, and as a
-last resort resends with only the first 4 images, before asking you to wait
-a minute and try again.
+aistudio.google.com/apikey → sign in with Google → Create API key. It's
+free — no card. The default brain is `gemini-3.5-flash-lite`, which reads
+images and video frames. If it hits the free daily limit, the app
+automatically retries other free Gemini models, and as a last resort
+resends with only the first 4 images.
 
 ## Privacy note
 
-Uploads are sent to OpenRouter's API for analysis — that's how the app thinks.
-For a video, only the extracted still frames are sent, not the whole video or
-its sound. Free models may log or train on what you send — the app explicitly
-allows data-collecting free endpoints, because many free vision providers
-won't serve the request otherwise — so crop your name
-and date of birth out of photos before uploading when you can.
+Uploads are sent to Google's Gemini API for analysis — that's how the app
+thinks. For a video, only the extracted still frames are sent, not the
+whole video or its sound. On the free tier, Google may use what you send
+to improve its products — so crop your name and date of birth out of
+photos before uploading when you can.
 Saved reads live in `history.json` in the app folder; hit "Clear saved reads"
 in the sidebar to wipe them.
 
@@ -73,8 +70,7 @@ photo, and that chat becomes Straight Scan.
 ## Make it yours
 
 - `DEFAULT_MODEL` at the top of `app.py`, or the Model box in the sidebar —
-  any vision-capable OpenRouter model works; free ones end in `:free`, and
-  `openrouter/free` auto-picks one with room.
+  any vision-capable Gemini model works.
 - `MAX_PDF_PAGES` — how many pages of a PDF get sent (default 6).
 - `MAX_VIDEO_FRAMES` — still frames pulled from each video (default 8);
   `MAX_TOTAL_IMAGES` caps photos + PDF pages + frames per read (default 12).
